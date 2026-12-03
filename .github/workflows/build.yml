@@ -1,0 +1,614 @@
+name: Build Flutter APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL download ZIP project Flutter"
+        required: true
+      tag:
+        description: "Tag build (unik per build)"
+        required: true
+      build_type:
+        description: "release / debug / profile"
+        required: true
+        default: "release"
+      only_analyze:
+        description: "Hanya jalankan flutter analyze (true/false)"
+        required: false
+        default: "false"
+      fast_mode:
+        description: "Build cepat: arm64 saja (true/false)"
+        required: false
+        default: "false"
+      flutter_version:
+        description: "Versi Flutter (auto = deteksi otomatis dari project)"
+        required: false
+        default: "auto"
+      java_version:
+        description: "Versi Java (auto = deteksi dari Gradle/AGP project)"
+        required: false
+        default: "auto"
+      flavor:
+        description: "Flavor Android (kosong = deteksi otomatis)"
+        required: false
+        default: ""
+
+concurrency:
+  group: flutter-build-${{ github.event.inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      ZIP_URL: ${{ github.event.inputs.zip_url }}
+      BUILD_TAG: ${{ github.event.inputs.tag }}
+      BUILD_TYPE: ${{ github.event.inputs.build_type }}
+      ONLY_ANALYZE: ${{ github.event.inputs.only_analyze }}
+      FAST_MODE: ${{ github.event.inputs.fast_mode }}
+      FLUTTER_INPUT: ${{ github.event.inputs.flutter_version }}
+      JAVA_INPUT: ${{ github.event.inputs.java_version }}
+      FLAVOR_INPUT: ${{ github.event.inputs.flavor }}
+
+    steps:
+      - name: Download ZIP project
+        run: |
+          set -uo pipefail
+          echo "=== Download ZIP project ==="
+          TOKEN="${{ secrets.GH_TOKEN }}"
+          download_zip() {
+            url="$1"
+            if [ -n "$TOKEN" ]; then
+              redirect="$(curl -fsS -o /dev/null -w '%{redirect_url}' \
+                -H "Authorization: Bearer $TOKEN" \
+                -H "Accept: application/octet-stream" \
+                --connect-timeout 20 --max-time 180 "$url" || true)"
+              if [ -n "$redirect" ]; then
+                curl -fL --retry 5 --retry-delay 3 \
+                  --connect-timeout 20 --max-time 900 \
+                  "$redirect" -o project.zip && return 0
+              fi
+            fi
+            curl -fL --retry 5 --retry-delay 3 \
+              --connect-timeout 20 --max-time 900 \
+              "$url" -o project.zip
+          }
+          if ! download_zip "$ZIP_URL"; then
+            echo "❌ Gagal download project.zip (URL/ token/ secret GH_TOKEN bermasalah)."
+            exit 1
+          fi
+          ls -lh project.zip
+          file project.zip
+
+      - name: Extract ZIP + deteksi otomatis project
+        run: |
+          set -euo pipefail
+          echo "=== Validasi ZIP ==="
+          if ! unzip -t project.zip > /dev/null 2>&1; then
+            echo "❌ project.zip bukan ZIP valid."
+            exit 1
+          fi
+          rm -rf project_raw
+          unzip -q project.zip -d project_raw
+
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.request
+
+          def setenv(key, value):
+              path = os.environ.get("GITHUB_ENV")
+              if not path:
+                  print("%s=%s" % (key, value))
+                  return
+              with open(path, "a", encoding="utf-8") as fh:
+                  fh.write("%s=%s\n" % (key, value))
+
+          def read_text(path):
+              try:
+                  with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                      return fh.read()
+              except Exception:
+                  return ""
+
+          def find_project():
+              skip = {".git", "build", ".dart_tool", ".gradle", "node_modules", ".idea",
+                      ".vscode", "android", "ios", "macos", "linux", "windows", "web"}
+              found = []
+              for root, dirs, files in os.walk("."):
+                  if root.count(os.sep) > 6:
+                      dirs[:] = []
+                      continue
+                  dirs[:] = [d for d in dirs if d not in skip]
+                  if "pubspec.yaml" in files:
+                      found.append(os.path.join(root, "pubspec.yaml"))
+              if not found:
+                  return None
+              def score(path):
+                  text = read_text(path)
+                  is_flutter = bool(re.search(r"sdk:\s*flutter|^\s*flutter\s*:\s*$", text, re.M))
+                  return (0 if is_flutter else 1, path.count(os.sep), len(path))
+              found.sort(key=score)
+              return found[0]
+
+          def parse_version(value):
+              match = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(value).strip())
+              if not match:
+                  return None
+              return (int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0))
+
+          def parse_rules(value):
+              text = str(value or "").strip().strip("'\"")
+              rules = []
+              for token in re.split(r"[\s,]+", text):
+                  token = token.strip()
+                  if not token or token in ("any", "*"):
+                      continue
+                  match = re.match(r"^(>=|<=|>|<|\^|~>|~|=)?\s*v?(\d+(?:\.\d+){0,2})", token)
+                  if not match:
+                      continue
+                  op = match.group(1) or "="
+                  ver = parse_version(match.group(2))
+                  if not ver:
+                      continue
+                  if op == "^":
+                      rules.append((">=", ver))
+                      rules.append(("<", (ver[0] + 1, 0, 0)))
+                  elif op in ("~", "~>"):
+                      rules.append((">=", ver))
+                      rules.append(("<", (ver[0], ver[1] + 1, 0)))
+                  else:
+                      rules.append((op, ver))
+              return rules
+
+          def satisfies(ver, rules):
+              if ver is None:
+                  return False
+              for op, ref in rules:
+                  if op == ">=" and not ver >= ref:
+                      return False
+                  if op == ">" and not ver > ref:
+                      return False
+                  if op == "<=" and not ver <= ref:
+                      return False
+                  if op == "<" and not ver < ref:
+                      return False
+                  if op in ("=", "==") and ver != ref:
+                      return False
+              return True
+
+          def environment_values(text):
+              match = re.search(r"^environment:[ \t]*(?:[^\n]*)\n((?:[ \t]+[^\n]*(?:\n|$))*)", text, re.M)
+              block = match.group(1) if match else ""
+              values = {}
+              for key in ("sdk", "flutter"):
+                  item = re.search(r"^[ \t]+" + key + r"\s*:\s*(.+?)\s*$", block, re.M)
+                  if item:
+                      values[key] = item.group(1).split("#")[0].strip()
+              return values
+
+          def project_pinned_flutter(project_root):
+              candidates = [
+                  (".fvmrc", r'"flutter"\s*:\s*"([^"]+)"'),
+                  (os.path.join(".fvm", "fvm_config.json"), r'"flutterSdkVersion"\s*:\s*"([^"]+)"'),
+                  (".tool-versions", r"^flutter\s+(\S+)"),
+                  (".flutter-version", r"^v?(\S+)\s*$"),
+              ]
+              for rel, pattern in candidates:
+                  text = read_text(os.path.join(project_root, rel))
+                  if not text:
+                      continue
+                  match = re.search(pattern, text, re.M)
+                  if match:
+                      return match.group(1).strip()
+              return ""
+
+          def load_releases():
+              url = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=30) as res:
+                          return json.loads(res.read().decode("utf-8"))
+                  except Exception as err:
+                      print("⚠️  Gagal ambil daftar rilis Flutter (%s) — coba lagi." % err)
+              return {}
+
+          def detect_java(project_root):
+              explicit = os.environ.get("JAVA_INPUT", "auto").strip()
+              if explicit.lower() not in ("", "auto"):
+                  return explicit
+              android = os.path.join(project_root, "android")
+              wrapper = os.path.join(android, "gradle", "wrapper", "gradle-wrapper.properties")
+              match = re.search(r"gradle-(\d+)\.(\d+)", read_text(wrapper))
+              major = int(match.group(1)) if match else None
+              minor = int(match.group(2)) if match else 0
+              if major is None:
+                  for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"):
+                      text = read_text(os.path.join(android, name))
+                      agp = re.search(r"com\.android\.tools\.build:gradle:(\d+\.\d+(?:\.\d+)?)", text)
+                      if not agp:
+                          agp = re.search(r"com\.android\.(?:application|library)['\"]?\s+version\s+['\"](\d+\.\d+(?:\.\d+)?)", text)
+                      if agp:
+                          ver = parse_version(agp.group(1))
+                          if ver:
+                              if ver[0] >= 8:
+                                  return "17"
+                              if ver[0] == 7:
+                                  return "17" if ver[1] >= 3 else "11"
+                              if ver[0] >= 4:
+                                  return "11"
+                              return "8"
+              if major is None:
+                  return "17"
+              if major >= 9:
+                  return "21"
+              if major >= 8:
+                  return "17"
+              if major == 7:
+                  return "17" if minor >= 3 else "11"
+              if major >= 5:
+                  return "11"
+              return "8"
+
+          def brace_block(text, key):
+              # Ambil isi blok `key { ... }` dengan pencocokan kurung kurawal,
+              # jadi tetap benar walau di dalamnya ada blok bersarang.
+              match = re.search(r"\b" + key + r"\s*\{", text)
+              if not match:
+                  return ""
+              start = match.end()
+              depth = 1
+              index = start
+              while index < len(text) and depth > 0:
+                  if text[index] == "{":
+                      depth += 1
+                  elif text[index] == "}":
+                      depth -= 1
+                  index += 1
+              return text[start:index - 1] if depth == 0 else ""
+
+          def detect_flavor(project_root):
+              explicit = os.environ.get("FLAVOR_INPUT", "").strip()
+              if explicit:
+                  return explicit
+              for rel in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+                  text = read_text(os.path.join(project_root, rel))
+                  if not text:
+                      continue
+                  inner = brace_block(text, "productFlavors")
+                  if not inner:
+                      continue
+                  # Groovy: nama { ... } — Kotlin DSL: create("nama") { ... }
+                  names = re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{", inner, re.M)
+                  names += re.findall(r"(?:create|register|maybeCreate)\(\s*[\"']([^\"']+)[\"']\s*\)", inner)
+                  names = [n for n in names if n not in ("dimension", "missingDimensionStrategy", "version")]
+                  names = list(dict.fromkeys(names))
+                  if not names:
+                      continue
+                  for pref in ("production", "prod", "release", "main", "playstore", "app", "stable"):
+                      for name in names:
+                          if name.lower() == pref:
+                              return name
+                  return names[0]
+              return ""
+
+          pubspec = find_project()
+          project_root = os.path.dirname(pubspec) if pubspec else "."
+          project_root = os.path.normpath(project_root) if project_root else "."
+          if project_root in ("", "."):
+              project_root = "."
+          pubspec_text = read_text(pubspec) if pubspec else ""
+          env_values = environment_values(pubspec_text) if pubspec_text else {}
+          sdk_rules = parse_rules(env_values.get("sdk", ""))
+          flutter_rules = parse_rules(env_values.get("flutter", ""))
+
+          requested = os.environ.get("FLUTTER_INPUT", "auto").strip()
+          if requested.lower() in ("", "auto"):
+              requested = project_pinned_flutter(project_root)
+
+          releases = load_releases().get("releases", [])
+          stable = [r for r in releases if str(r.get("channel")) == "stable" and r.get("archive")]
+          stable.sort(key=lambda r: parse_version(str(r.get("version", "")).split("+")[0]) or (0, 0, 0), reverse=True)
+
+          def dart_of(release):
+              return parse_version(str(release.get("dart_sdk_version", "")).split(" ")[0].split("+")[0])
+
+          def archive_url(release):
+              archive = str(release.get("archive") or "")
+              if archive:
+                  return "https://storage.googleapis.com/flutter_infra_release/releases/" + archive
+              ver = str(release.get("version", "")).split("+")[0]
+              return "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_%s-stable.tar.xz" % ver
+
+          def matching(release, with_dart=True):
+              ver = parse_version(str(release.get("version", "")).split("+")[0])
+              if flutter_rules and not satisfies(ver, flutter_rules):
+                  return False
+              if with_dart and sdk_rules and not satisfies(dart_of(release), sdk_rules):
+                  return False
+              return True
+
+          if requested:
+              chosen = [r for r in stable if str(r.get("version", "")).split("+")[0] == requested]
+              candidates = chosen[:1] or [{"version": requested, "archive": ""}]
+              fallbacks = [r for r in stable if matching(r) and r not in candidates][:3]
+          else:
+              candidates = [r for r in stable if matching(r)][:1]
+              if not candidates:
+                  candidates = [r for r in stable if matching(r, with_dart=False)][:1]
+              if not candidates:
+                  candidates = stable[:1]
+              fallbacks = [r for r in stable if matching(r) and r not in candidates][:3]
+
+          # Kalau tidak ada versi yang memenuhi SEMUA batas (project lama yang
+          # minta Dart 2.x, atau batas atas SDK yang tidak terpenuhi), susun
+          # kandidat cadangan dari versi TERDEKAT di atas batas bawah SDK —
+          # supaya project Flutter lama tetap bisa di-build, bukan langsung gagal.
+          if not fallbacks:
+              relaxed = [(op, ver) for op, ver in sdk_rules if op in (">=", ">")]
+              pool = []
+              for release in stable:
+                  if release in candidates:
+                      continue
+                  if flutter_rules and not satisfies(parse_version(str(release.get("version", "")).split("+")[0]), flutter_rules):
+                      continue
+                  if relaxed and not satisfies(dart_of(release), relaxed):
+                      continue
+                  pool.append(release)
+              pool.sort(key=lambda r: parse_version(str(r.get("version", "")).split("+")[0]) or (0, 0, 0))
+              fallbacks = pool[:4]
+
+          if not candidates:
+              print("❌ Tidak ada kandidat versi Flutter (cek koneksi ke storage.googleapis.com).")
+              sys.exit(1)
+
+          primary = candidates[0]
+          fallback_items = ["%s|%s" % (str(r.get("version", "")).split("+")[0], archive_url(r)) for r in fallbacks]
+
+          print("Project dir    : %s" % project_root)
+          print("SDK project    : %s" % env_values.get("sdk", "(tidak ditulis)"))
+          print("Flutter project: %s" % env_values.get("flutter", "(tidak ditulis)"))
+          print("Flutter dipilih: %s" % primary.get("version"))
+
+          setenv("PROJECT_DIR", project_root)
+          setenv("FLUTTER_VERSION", str(primary.get("version", "")).split("+")[0])
+          setenv("FLUTTER_ARCHIVE", archive_url(primary))
+          setenv("FLUTTER_FALLBACKS", ",".join(fallback_items))
+          setenv("JAVA_VERSION", detect_java(project_root))
+          setenv("FLAVOR", detect_flavor(project_root))
+          PY
+
+      - name: Ringkasan deteksi
+        run: |
+          echo "Project dir : ${PROJECT_DIR}"
+          echo "Flutter     : ${FLUTTER_VERSION}"
+          echo "Java        : ${JAVA_VERSION}"
+          echo "Flavor      : ${FLAVOR:-(tidak ada / tidak dipakai)}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install Flutter (semua versi, tanpa dipaku)
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME/flutter"
+          echo "⬇️  Install Flutter ${FLUTTER_VERSION}"
+          curl -fL --retry 5 --retry-delay 3 \
+            --connect-timeout 20 --max-time 900 \
+            "${FLUTTER_ARCHIVE}" -o /tmp/flutter.tar.xz
+          tar -xf /tmp/flutter.tar.xz -C "$HOME"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          echo "FLUTTER_VERSION_INSTALLED=${FLUTTER_VERSION}" >> "$GITHUB_ENV"
+          export PATH="$HOME/flutter/bin:$PATH"
+          flutter config --no-analytics > /dev/null 2>&1 || true
+          flutter --version
+
+      - name: Optimasi Gradle (skip lint, memory)
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/fast.gradle" <<'GINIT'
+          allprojects {
+            tasks.whenTaskAdded { task ->
+              def name = task.name.toLowerCase()
+              if (name.startsWith("lint") || name.contains("lintvital")) {
+                task.enabled = false
+              }
+            }
+          }
+          GINIT
+          touch "$HOME/.gradle/gradle.properties"
+          grep -q "org.gradle.jvmargs" "$HOME/.gradle/gradle.properties" || \
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC" >> "$HOME/.gradle/gradle.properties"
+          grep -q "org.gradle.parallel" "$HOME/.gradle/gradle.properties" || \
+            echo "org.gradle.parallel=true" >> "$HOME/.gradle/gradle.properties"
+          grep -q "android.useAndroidX" "$HOME/.gradle/gradle.properties" || \
+            echo "android.useAndroidX=true" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Perbaiki konfigurasi Android (namespace / compileSdk)
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          path = None
+          for candidate in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+              if os.path.exists(candidate):
+                  path = candidate
+                  break
+          if not path:
+              print("Tidak ada android/app/build.gradle — tidak ada yang diperbaiki.")
+              raise SystemExit(0)
+
+          text = open(path, encoding="utf-8", errors="ignore").read()
+          changed = False
+          kotlin = path.endswith(".kts")
+
+          def assignment(key, value):
+              return '%s = %s' % (key, value) if kotlin else '%s %s' % (key, value)
+
+          if not re.search(r"^\s*namespace\b", text, re.M):
+              app_id = re.search(r"applicationId\s*=?\s*[\"']([^\"']+)[\"']", text)
+              if app_id:
+                  target = re.search(r"^(\s*)defaultConfig\s*\{", text, re.M)
+                  if target:
+                      indent = target.group(1)
+                      text = text[:target.start()] + indent + assignment("namespace", '"%s"' % app_id.group(1)) + "\n" + text[target.start():]
+                      changed = True
+                      print('namespace "%s" ditambahkan (AGP 8 wajib punya namespace).' % app_id.group(1))
+
+          if not re.search(r"\bcompileSdk(Version)?\b", text):
+              target = re.search(r"^(\s*)defaultConfig\s*\{", text, re.M)
+              if target:
+                  indent = target.group(1)
+                  text = text[:target.start()] + indent + assignment("compileSdk", "34") + "\n" + text[target.start():]
+                  changed = True
+                  print("compileSdk 34 ditambahkan (compileSdk wajib ada di AGP 8).")
+
+          if changed:
+              open(path, "w", encoding="utf-8").write(text)
+          else:
+              print("Konfigurasi Android sudah lengkap.")
+          PY
+
+      - name: Analyze project
+        if: ${{ github.event.inputs.only_analyze == 'true' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/flutter/bin:$PATH"
+          if [ ! -f pubspec.yaml ]; then
+            echo "❌ pubspec.yaml tidak ditemukan — project ini bukan project Flutter."
+            exit 1
+          fi
+          flutter pub get || true
+          # Analyze-only: sengaja FAIL kalau ada issue, supaya bot (handler
+          # rename/analyze) membaca log job yang gagal & menampilkan barisnya.
+          # Tanpa issue → exit 0 (run sukses = kode bersih).
+          flutter analyze
+          exit $?
+
+      - name: Get dependencies (auto semua versi Flutter)
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/flutter/bin:$PATH"
+          if [ ! -f pubspec.yaml ]; then
+            echo "Tidak ada pubspec.yaml (project Gradle native) — lewati pub get."
+            exit 0
+          fi
+          try_pub() {
+            for i in 1 2 3; do
+              if timeout 600 flutter pub get; then
+                return 0
+              fi
+              echo "⚠️  pub get percobaan ${i} gagal — ulangi 5 detik lagi."
+              sleep 5
+            done
+            return 1
+          }
+          if try_pub; then
+            echo "✅ pub get sukses dengan Flutter ${FLUTTER_VERSION_INSTALLED:-${FLUTTER_VERSION}}."
+            exit 0
+          fi
+          IFS=',' read -r -a FBS <<< "${FLUTTER_FALLBACKS:-}"
+          for entry in "${FBS[@]}"; do
+            if [ -z "$entry" ]; then
+              continue
+            fi
+            ver="${entry%%|*}"
+            url="${entry#*|}"
+            if [ -z "$ver" ] || [ -z "$url" ]; then
+              continue
+            fi
+            echo "🔁 SDK project tidak cocok dengan Flutter ${FLUTTER_VERSION_INSTALLED:-${FLUTTER_VERSION}} — coba Flutter ${ver}"
+            rm -rf "$HOME/flutter"
+            if ! curl -fL --retry 3 --connect-timeout 20 --max-time 900 "$url" -o /tmp/flutter.tar.xz; then
+              continue
+            fi
+            if ! tar -xf /tmp/flutter.tar.xz -C "$HOME"; then
+              continue
+            fi
+            export PATH="$HOME/flutter/bin:$PATH"
+            echo "FLUTTER_VERSION_INSTALLED=${ver}" >> "$GITHUB_ENV"
+            if try_pub; then
+              echo "✅ pub get sukses dengan Flutter ${ver}."
+              exit 0
+            fi
+          done
+          echo "❌ pub get gagal di semua versi Flutter kandidat — lihat pesan SDK/dependency di atas."
+          exit 1
+
+      - name: Build APK
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -uo pipefail
+          if [ ! -f pubspec.yaml ]; then
+            gradlew="$(find . -maxdepth 4 -name gradlew | head -n 1)"
+            if [ -z "$gradlew" ]; then
+              echo "❌ Tidak ada pubspec.yaml maupun gradlew — bukan project Flutter/Android."
+              exit 1
+            fi
+            chmod +x "$gradlew"
+            cd "$(dirname "$gradlew")"
+            task="assembleRelease"
+            if [ "${BUILD_TYPE}" = "debug" ]; then
+              task="assembleDebug"
+            fi
+            ./gradlew "$task" --no-daemon
+            exit $?
+          fi
+
+          export PATH="$HOME/flutter/bin:$PATH"
+          args=(apk)
+          case "${BUILD_TYPE}" in
+            debug) args+=(--debug) ;;
+            profile) args+=(--profile) ;;
+            *) args+=(--release) ;;
+          esac
+          if [ -n "${FLAVOR:-}" ]; then
+            args+=(--flavor "${FLAVOR}")
+          fi
+          if [ "${FAST_MODE}" = "true" ]; then
+            args+=(--target-platform android-arm64 --no-tree-shake-icons)
+          else
+            args+=(--target-platform android-arm,android-arm64)
+            if [ "${BUILD_TYPE}" = "release" ]; then
+              args+=(--no-tree-shake-icons)
+            fi
+          fi
+          echo "flutter build ${args[*]}"
+          flutter build "${args[@]}"
+
+      - name: Cari hasil APK
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        run: |
+          set -uo pipefail
+          apk="$(find . -path "*/build/app/outputs/*" -name "*.apk" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)"
+          if [ -z "$apk" ]; then
+            apk="$(find . -name "*.apk" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)"
+          fi
+          if [ -z "$apk" ]; then
+            echo "❌ APK tidak ditemukan setelah build selesai."
+            exit 1
+          fi
+          apk_rel="${apk#./}"
+          echo "✅ APK: ${apk_rel} ($(du -h "${apk}" | cut -f1))"
+          echo "APK_PATH=${apk_rel}" >> "$GITHUB_ENV"
+
+      - name: Upload APK (artifact)
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-${{ github.event.inputs.build_type }}-${{ github.event.inputs.tag }}
+          path: ${{ env.APK_PATH }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
