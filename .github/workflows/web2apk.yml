@@ -1,0 +1,324 @@
+name: Web2APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      web_url:
+        description: "URL Website"
+        required: true
+      app_name:
+        description: "Nama Aplikasi"
+        required: true
+      icon_url:
+        description: "URL Icon"
+        required: true
+
+concurrency:
+  group: web2apk-${{ github.event.inputs.app_name }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      APP_NAME: ${{ github.event.inputs.app_name }}
+      WEB_URL: ${{ github.event.inputs.web_url }}
+      ICON_URL: ${{ github.event.inputs.icon_url }}
+
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter (stable terbaru)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Flutter project
+        run: |
+          set -euo pipefail
+          PKG="$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr ' ' '_' | tr -cd '[:alnum:]_')"
+          if [ -z "$PKG" ]; then
+            PKG="webapp"
+          fi
+          flutter create --org com.webapk --project-name "$PKG" --platforms=android myapp
+
+      - name: Tambah dependency
+        working-directory: myapp
+        run: |
+          set -euo pipefail
+          flutter pub add webview_flutter connectivity_plus
+          flutter pub add --dev flutter_launcher_icons
+
+      - name: Download icon
+        run: |
+          set -uo pipefail
+          mkdir -p myapp/assets/icon
+          TOKEN="${{ secrets.GH_TOKEN }}"
+          if [ -n "$TOKEN" ]; then
+            redirect="$(curl -fsS -o /dev/null -w '%{redirect_url}' \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/octet-stream" \
+              --connect-timeout 20 --max-time 180 "$ICON_URL" || true)"
+            if [ -n "$redirect" ]; then
+              ICON_URL="$redirect"
+            fi
+          fi
+          curl -fL --retry 3 --connect-timeout 20 --max-time 300 "$ICON_URL" -o myapp/assets/icon/icon_raw
+          if command -v convert > /dev/null 2>&1 || command -v magick > /dev/null 2>&1; then
+            if command -v convert > /dev/null 2>&1; then
+              convert myapp/assets/icon/icon_raw -resize 1024x1024 myapp/assets/icon/icon.png
+            else
+              magick myapp/assets/icon/icon_raw -resize 1024x1024 myapp/assets/icon/icon.png
+            fi
+          else
+            sudo apt-get update -y > /dev/null
+            sudo apt-get install -y imagemagick > /dev/null
+            convert myapp/assets/icon/icon_raw -resize 1024x1024 myapp/assets/icon/icon.png
+          fi
+
+      - name: Tulis main.dart
+        run: |
+          set -euo pipefail
+          cat > myapp/lib/main.dart <<'DART'
+          import 'dart:async';
+
+          import 'package:connectivity_plus/connectivity_plus.dart';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          const String appTitle = '__APP_NAME__';
+          const String webUrl = '__WEB_URL__';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness: Brightness.dark,
+            ));
+            runApp(const MyApp());
+          }
+
+          class MyApp extends StatelessWidget {
+            const MyApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: appTitle,
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true, primarySwatch: Colors.blue),
+                home: const SplashScreen(),
+              );
+            }
+          }
+
+          class SplashScreen extends StatefulWidget {
+            const SplashScreen({super.key});
+
+            @override
+            State<SplashScreen> createState() => _SplashScreenState();
+          }
+
+          class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderStateMixin {
+            late final AnimationController _controller;
+            bool _checking = false;
+            bool _dialogShown = false;
+
+            @override
+            void initState() {
+              super.initState();
+              _controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))
+                ..forward();
+              Timer(const Duration(milliseconds: 1400), _checkAndOpen);
+            }
+
+            Future<void> _checkAndOpen() async {
+              if (_checking) {
+                return;
+              }
+              _checking = true;
+              List<ConnectivityResult> results = <ConnectivityResult>[];
+              try {
+                results = await Connectivity().checkConnectivity();
+              } catch (_) {
+                results = <ConnectivityResult>[ConnectivityResult.mobile];
+              }
+              final bool offline = results.every((r) => r == ConnectivityResult.none);
+              if (!mounted) {
+                return;
+              }
+              if (offline) {
+                _checking = false;
+                _showOfflineDialog();
+                return;
+              }
+              Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const WebViewPage()));
+            }
+
+            void _showOfflineDialog() {
+              if (!mounted || _dialogShown) {
+                return;
+              }
+              _dialogShown = true;
+              showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (context) => AlertDialog(
+                  title: const Text('Gagal Terhubung'),
+                  content: const Text('Tidak ada koneksi internet. Sambungkan dulu lalu coba lagi.'),
+                  actions: <Widget>[
+                    TextButton(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        _dialogShown = false;
+                        _checking = false;
+                      },
+                      child: const Text('Tutup'),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        _dialogShown = false;
+                        _checkAndOpen();
+                      },
+                      child: const Text('Coba Lagi'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            @override
+            void dispose() {
+              _controller.dispose();
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                body: Center(
+                  child: FadeTransition(
+                    opacity: _controller,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: <Widget>[
+                        const Icon(Icons.public, size: 84, color: Colors.blue),
+                        const SizedBox(height: 18),
+                        Text(
+                          appTitle,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 18),
+                        const SizedBox(
+                          width: 26,
+                          height: 26,
+                          child: CircularProgressIndicator(strokeWidth: 3),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+
+          class WebViewPage extends StatefulWidget {
+            const WebViewPage({super.key});
+
+            @override
+            State<WebViewPage> createState() => _WebViewPageState();
+          }
+
+          class _WebViewPageState extends State<WebViewPage> {
+            late final WebViewController _controller;
+
+            @override
+            void initState() {
+              super.initState();
+              _controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setBackgroundColor(Colors.white)
+                ..setNavigationDelegate(NavigationDelegate(
+                  onNavigationRequest: (NavigationRequest request) => NavigationDecision.navigate,
+                ))
+                ..loadRequest(Uri.parse(webUrl));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                body: SafeArea(
+                  child: WebViewWidget(controller: _controller),
+                ),
+              );
+            }
+          }
+          DART
+
+          APP_NAME_SAFE="$(printf '%s' "$APP_NAME" | sed 's/[&|]/\\&/g')"
+          WEB_URL_SAFE="$(printf '%s' "$WEB_URL" | sed 's/[&|]/\\&/g')"
+          sed -i "s|__APP_NAME__|${APP_NAME_SAFE}|g" myapp/lib/main.dart
+          sed -i "s|__WEB_URL__|${WEB_URL_SAFE}|g" myapp/lib/main.dart
+
+      - name: Perbaiki AndroidManifest (internet + label)
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          manifest = "myapp/android/app/src/main/AndroidManifest.xml"
+          if not os.path.exists(manifest):
+              print("AndroidManifest.xml tidak ditemukan — lewati.")
+              sys.exit(0)
+
+          name = os.environ.get("APP_NAME", "App")
+          text = open(manifest, encoding="utf-8").read()
+          permissions = (
+              '    <uses-permission android:name="android.permission.INTERNET" />\n'
+              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n'
+          )
+          if "android.permission.INTERNET" not in text:
+              text = text.replace("<application", permissions + "<application", 1)
+          text = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % name.replace('"', ""), text, count=1)
+          open(manifest, "w", encoding="utf-8").write(text)
+          print("AndroidManifest diperbarui.")
+          PY
+
+      - name: Generate launcher icon
+        working-directory: myapp
+        run: |
+          set -euo pipefail
+          cat > flutter_launcher_icons.yaml <<'EOF'
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon/icon.png"
+            min_sdk_android: 21
+          EOF
+          echo "  assets:" >> pubspec.yaml
+          echo "    - assets/icon/" >> pubspec.yaml
+          dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
+
+      - name: Build APK
+        working-directory: myapp
+        run: |
+          set -euo pipefail
+          flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: web2apk-release-${{ github.run_id }}
+          path: myapp/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
