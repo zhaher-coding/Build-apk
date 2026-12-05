@@ -1081,19 +1081,34 @@ jobs:
           for f in "$RUNNER_TEMP"/ci/*.py; do python3 -m py_compile "$f"; done
           echo "✅ skrip bantu siap"
 
-      # ═══════════════ JALUR CEPAT (identik dengan referensi) ═══════════════
-      - name: Setup Java 17 (jalur cepat)
+      # ═══════════════ JALUR CEPAT (resep referensi + versi yang cocok dengan project) ═══════════════
+      # Dulu jalur cepat SELALU Flutter stable terbaru + Java 17 → project lama / project dengan Gradle lama
+      # pasti gagal dulu (buang 5-15 menit) baru pindah ke jalur pintar. Sekarang versi dideteksi lebih dulu
+      # (detect.py, ±5 dtk): project modern tetap dapat stable terbaru + Java 17 (sama seperti sebelumnya),
+      # project lama langsung dapat Flutter & Java yang cocok. Kalau deteksi gagal → stable + Java 17.
+      - name: Deteksi versi project (jalur cepat)
+        if: ${{ github.event.inputs.only_analyze != 'true' }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: |
+          python3 "$RUNNER_TEMP/ci/detect.py" || echo "⚠️ deteksi gagal — jalur cepat pakai Flutter stable + Java 17"
+          echo "CACHE_WEEK=$(date -u +%G-%V)" >> "$GITHUB_ENV"
+          echo "--- hasil ---"
+          grep -E '^(FLUTTER_VER|JAVA_VER|IS_FLUTTER|GRADLE_VER|AGP_VER)=' "$GITHUB_ENV" || true
+
+      - name: Setup Java (jalur cepat)
         if: ${{ github.event.inputs.only_analyze != 'true' }}
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
-          java-version: "17"
+          java-version: ${{ env.JAVA_VER || '17' }}
 
-      - name: Setup Flutter stable (jalur cepat)
+      - name: Setup Flutter (jalur cepat)
         if: ${{ github.event.inputs.only_analyze != 'true' }}
         timeout-minutes: 10
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VER }}
           channel: "stable"
           cache: true
 
@@ -1153,9 +1168,17 @@ jobs:
           echo "▶ flutter build apk ${FLAGS[*]}" >> "$LOG"
           timeout --kill-after=30 3000 flutter build apk "${FLAGS[@]}" >> "$LOG" 2>&1
           RC=$?
-          if [ -z "$(find_apk)" ] && [ "$RC" -ne 124 ] && [ $((SECONDS - START)) -lt 1800 ]; then
-            # Stabilitas: 1x retry dengan state bersih (daemon/cache Gradle macet sering jadi penyebab gagal acak)
-            echo "⚠️ build gagal — mencoba ulang sekali dengan state bersih" >> "$LOG"
+          # Gangguan SEMENTARA (jaringan putus, repo Maven 5xx/429, daemon mati, OOM, disk): ulang di jalur yang sama
+          # biasanya berhasil. Error DETERMINISTIK (versi Gradle/AGP/Flutter tidak cocok, plugin hilang, kode salah):
+          # mengulang build yang sama hanya membuang 5-15 menit → langsung ke jalur pintar.
+          is_transient() {
+            tail -n 500 "$LOG" | grep -qiE 'Read timed out|Connect timed out|Connection (reset|refused|closed)|Remote host (closed|terminated)|Premature end of (Content|chunk)|Received status code (429|5[0-9][0-9])|Network is unreachable|Temporary failure in name resolution|Failed host lookup|SocketTimeout|SSLHandshake|HandshakeException|TlsException|Daemon (disappeared|will be stopped)|Gradle build daemon|OutOfMemoryError|Java heap space|GC overhead|Metaspace|No space left|Could not install Gradle distribution|Too many open files|(^|[^a-z])Killed($|[^a-z])'
+          }
+          if [ -z "$(find_apk)" ] && [ "$RC" -ne 124 ] && [ $((SECONDS - START)) -lt 1800 ] && ! is_transient; then
+            echo "ℹ️ kegagalan bukan gangguan sementara (kemungkinan versi/struktur project) — tidak diulang, lanjut jalur pintar" >> "$LOG"
+          fi
+          if [ -z "$(find_apk)" ] && [ "$RC" -ne 124 ] && [ $((SECONDS - START)) -lt 1800 ] && is_transient; then
+            echo "⚠️ build gagal karena gangguan sementara — mencoba ulang sekali dengan state bersih" >> "$LOG"
             (cd android 2> /dev/null && ./gradlew --stop > /dev/null 2>&1)
             rm -rf ~/.gradle/daemon 2> /dev/null
             flutter clean >> "$LOG" 2>&1
