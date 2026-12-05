@@ -345,7 +345,22 @@ jobs:
                   if legacy:
                       sdk_c = [c for c in sdk_c if c[0] not in ("<", "<=")] + [("<", (3, 0, 0))]
                       log("project pra null-safety -> dibatasi Flutter dengan Dart < 3.0")
+                  # Batas bawah SDK dari pubspec.lock (bagian "sdks:" = nilai tertinggi yang dituntut semua dependency).
+                  # Banyak project (terutama base mod) mendeklarasikan constraint SDK terlalu longgar / pin Flutter basi,
+                  # padahal dependency-nya butuh Dart lebih baru -> pub get gagal di Flutter lama. Lock tidak bohong.
+                  lock_floor = None
+                  lock = read(os.path.join(PROJECT, "pubspec.lock"))
+                  m_lock = re.search(r"^sdks:\s*\n(?:[ \t]+.*\n?)*?[ \t]+dart:\s*[\"']?([^\"'\n]+)", lock, re.M)
+                  if m_lock:
+                      lows = [v for op, v in parse_constraint(m_lock.group(1)) if op in (">=", ">", "==")]
+                      if lows:
+                          lock_floor = max(lows)
+                          sdk_c = sdk_c + [(">=", lock_floor)]
+                          log(f"pubspec.lock menuntut Dart >= {'.'.join(map(str, lock_floor))}")
                   pin, pin_src = find_pin(fl_s)
+                  if pin and lock_floor and pin in rel and rel[pin] < lock_floor:
+                      log(f"pin Flutter {fmt(pin)} ({pin_src}) diabaikan: Dart-nya lebih rendah dari yang dituntut dependency")
+                      pin = None
                   best = {}
                   for fv, dv in rel.items():
                       if not satisfies(dv, sdk_c): continue
@@ -400,6 +415,13 @@ jobs:
                       "AGP_VER": ".".join(map(str, agp)) if agp else "",
                   }
                   log(f"Gradle wrapper: {out['GRADLE_VER'] or '-'}  AGP: {out['AGP_VER'] or '-'}")
+              try:
+                  if pub:
+                      rel_out = os.path.join(os.environ.get("RUNNER_TEMP", "."), "releases.json")
+                      with open(rel_out, "w") as f:
+                          json.dump({"online": bool(online), "legacy": bool(legacy), "releases": [[fmt(fv), ".".join(map(str, dv))] for fv, dv in rel.items() if fv[0] != 999]}, f)
+              except Exception as e:
+                  log(f"gagal menulis releases.json: {e}")
               if GH_ENV:
                   with open(GH_ENV, "a") as f:
                       for k, v in out.items():
@@ -912,6 +934,56 @@ jobs:
                       if s != o: write(p, s); n += 1
                   if n: say(f"flag JVM tidak valid dibuang ({n} file)"); actions.append("GRADLE_STOP=1"); changed = True
 
+          # 16) AGP 8.x/9: getDefaultProguardFile('proguard-android.txt') tidak didukung lagi (plugin lama di pub-cache memakainya).
+          #     Ganti ke 'proguard-android-optimize.txt' (ada di semua versi AGP) di file yang disebut log, project, dan pub-cache.
+          def pubcache_dirs():
+              out = []
+              for d in (os.environ.get("PUB_CACHE"), os.path.expanduser("~/.pub-cache")):
+                  if d and os.path.isdir(d) and d not in out: out.append(d)
+              return out
+
+
+          def patch_tree(roots, subs):
+              """subs: [(regex, pengganti)] pada file .gradle/.gradle.kts di bawah roots. Mengembalikan jumlah file berubah."""
+              n = 0
+              for base in roots:
+                  for root, dirs, files in os.walk(base):
+                      dirs[:] = [d for d in dirs if d not in (".gradle", "build", ".git", ".dart_tool", "node_modules")]
+                      for f in files:
+                          if not f.endswith((".gradle", ".gradle.kts")): continue
+                          fp = os.path.join(root, f)
+                          try:
+                              o = open(fp, "r", encoding="utf-8", errors="ignore").read()
+                          except Exception:
+                              continue
+                          t = o
+                          for pat, rep in subs:
+                              t = re.sub(pat, rep, t)
+                          if t != o:
+                              write(fp, t); n += 1
+              return n
+
+
+          if re.search(r"getDefaultProguardFile\(.?proguard-android\.txt.?\)[`' ]*\s*is no longer supported|proguard-android\.txt.{0,40}no longer supported", log_text):
+              if mark("proguard-txt"):
+                  roots = [r for r in [android] + pubcache_dirs() if os.path.isdir(r)]
+                  n = patch_tree(roots, [(r"proguard-android\.txt", "proguard-android-optimize.txt")])
+                  # file yang disebut log (mis. plugin git di luar pub-cache)
+                  for fp in set(re.findall(r"Build file '([^']+\.(?:gradle|kts))'", log_text)):
+                      o = read(fp)
+                      if "proguard-android.txt" in o:
+                          write(fp, o.replace("proguard-android.txt", "proguard-android-optimize.txt")); n += 1
+                  if n:
+                      say(f"proguard-android.txt -> proguard-android-optimize.txt di {n} file"); actions.append("GRADLE_STOP=1"); changed = True
+
+          # 17) lintOptions { } dihapus di AGP baru -> lint { } (didukung sejak AGP 7)
+          if re.search(r"Could not find method lintOptions\(\)|lintOptions.*(removed|no longer)", log_text):
+              if mark("lintoptions"):
+                  roots = [r for r in [android] + pubcache_dirs() if os.path.isdir(r)]
+                  n = patch_tree(roots, [(r"\blintOptions\s*\{", "lint {")])
+                  if n:
+                      say(f"lintOptions -> lint di {n} file"); actions.append("GRADLE_STOP=1"); changed = True
+
           state["done"] = sorted(done)
           json.dump(state, open(statef, "w"))
           with open(outf, "w") as f:
@@ -1077,6 +1149,108 @@ jobs:
               log("gabung manifest gagal:", e)
           log("selesai")
           PYEOF
+          cat > "$RUNNER_TEMP/ci/pick.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Pilih versi Flutter BERIKUTNYA setelah satu percobaan gagal, berdasarkan apa yang dipelajari dari error.
+
+          Pemakaian: pick.py <releases.json> <state.json> <log_slice> [versi_yang_baru_gagal]
+          Cetak satu versi (mis. 3.38.5) atau tidak mencetak apa-apa bila tidak ada kandidat layak.
+
+          Yang dipelajari dari log (disimpan di state.json, hanya bertambah ketat):
+            - "requires SDK version X"          -> Dart minimal X (kandidat harus punya Dart >= X)
+            - groovy.xml.QName / Gradle terlalu baru untuk Flutter ini -> versi yang gagal TERLALU LAMA (kandidat harus lebih baru)
+            - error lain yang bukan soal SDK    -> versi yang gagal dianggap TERLALU BARU (kandidat harus lebih lama):
+              plugin lama vs AGP/Gradle baru (proguard-android.txt, builtInKotlin, ...)
+          Urutan: versi terbaru dulu (patch terakhir tiap minor) di antara batas-batas itu, tanpa mengulang yang sudah dicoba.
+          """
+          import json, re, sys
+
+
+          def vt(s):
+              m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(s or ""))
+              return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0)) if m else None
+
+
+          def fmt(v):
+              return "%d.%d.%d" % v
+
+
+          def classify(text):
+              """-> (dart_floor | None, too_old: bool, too_new: bool)."""
+              floors = [vt(x) for x in re.findall(r"requires SDK version\s*[\^>=]*\s*(\d+(?:\.\d+){0,2})", text)]
+              floors += [vt(x) for x in re.findall(r"requires (?:the )?Dart SDK(?: version)?\s*[\^>=]*\s*(\d+(?:\.\d+){0,2})", text)]
+              floor = max([f for f in floors if f] or [None]) if any(floors) else None
+              too_old = bool(re.search(
+                  r"groovy\.xml\.QName|unable to resolve class groovy|Unsupported class file major version 6[5-9]|"
+                  r"requires Gradle (?:version )?(?:9|\d{2})|minimum supported Gradle version is 9|Flutter.*requires.*newer|"
+                  r"flutter_tools.*(?:not compatible|incompatible).*Gradle", text, re.I))
+              sdk_only = bool(floor) or bool(re.search(r"version solving failed|current Dart SDK version|current Flutter SDK version", text, re.I))
+              too_new = (not too_old) and (not sdk_only)
+              return floor, too_old, too_new
+
+
+          def main():
+              rel_f, state_f, log_f = sys.argv[1:4]
+              failed = vt(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+              try:
+                  data = json.load(open(rel_f))
+              except Exception:
+                  return
+              try:
+                  st = json.load(open(state_f))
+              except Exception:
+                  st = {}
+              st.setdefault("tried", [])
+              text = open(log_f, "r", encoding="utf-8", errors="ignore").read() if log_f != "-" else ""
+              floor, too_old, too_new = classify(text)
+              if floor and (not st.get("dart_floor") or tuple(st["dart_floor"]) < floor):
+                  st["dart_floor"] = list(floor)
+              if failed:
+                  if too_old:
+                      if not st.get("lo_excl") or tuple(st["lo_excl"]) < failed:
+                          st["lo_excl"] = list(failed)
+                  elif too_new:
+                      if not st.get("hi_excl") or tuple(st["hi_excl"]) > failed:
+                          st["hi_excl"] = list(failed)
+                  elif floor:
+                      # Flutter ini terlalu LAMA untuk dependency (Dart kurang) -> semua yang <= ini juga
+                      if not st.get("lo_excl") or tuple(st["lo_excl"]) < failed:
+                          st["lo_excl"] = list(failed)
+                  if fmt(failed) not in st["tried"]:
+                      st["tried"].append(fmt(failed))
+
+              legacy = bool(data.get("legacy"))
+              best = {}
+              for fv_s, dv_s in data.get("releases", []):
+                  fv, dv = vt(fv_s), vt(dv_s)
+                  if not fv or not dv:
+                      continue
+                  if legacy and dv >= (3, 0, 0):
+                      continue
+                  if (not legacy) and fv < (3, 0, 0):
+                      continue
+                  if st.get("dart_floor") and dv < tuple(st["dart_floor"]):
+                      continue
+                  if st.get("lo_excl") and not fv > tuple(st["lo_excl"]):
+                      continue
+                  if st.get("hi_excl") and not fv < tuple(st["hi_excl"]):
+                      continue
+                  if fmt(fv) in st["tried"]:
+                      continue
+                  k = fv[:2]
+                  if k not in best or fv > best[k]:
+                      best[k] = fv
+              json.dump(st, open(state_f, "w"))
+              if best:
+                  nxt = max(best.values())
+                  st["tried"].append(fmt(nxt))
+                  json.dump(st, open(state_f, "w"))
+                  print(fmt(nxt))
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
           chmod +x "$RUNNER_TEMP"/ci/*.py
           for f in "$RUNNER_TEMP"/ci/*.py; do python3 -m py_compile "$f"; done
           echo "✅ skrip bantu siap"
@@ -1164,6 +1338,15 @@ jobs:
           if [ $? -ne 0 ]; then
             echo "⚠️ pub get gagal di jalur cepat — lanjut jalur pintar" >> "$LOG"
             exit 0
+          fi
+          # Tambalan plugin lama (AGP baru menolak jcenter() & proguard-android.txt) — aman untuk semua versi AGP
+          PC="${PUB_CACHE:-$HOME/.pub-cache}"
+          if [ -d "$PC" ]; then
+            grep -rl --include=*.gradle --include=*.kts "jcenter()" "$PC" 2> /dev/null | xargs -r sed -i 's/jcenter()/mavenCentral()/g'
+            grep -rl --include=*.gradle --include=*.kts "proguard-android\.txt" "$PC" 2> /dev/null | xargs -r sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g'
+          fi
+          if [ -d android ]; then
+            grep -rl --include=*.gradle --include=*.kts "proguard-android\.txt" android 2> /dev/null | xargs -r sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g'
           fi
           echo "▶ flutter build apk ${FLAGS[*]}" >> "$LOG"
           timeout --kill-after=30 3000 flutter build apk "${FLAGS[@]}" >> "$LOG" 2>&1
@@ -1392,6 +1575,16 @@ jobs:
           slice_from() { tail -c +$(($1 + 1)) "$LOG" > "$SLICE"; }
 
           PRIMARY_PATH="$PATH"
+          # PATH deterministik: buang semua folder berisi `flutter` dari PATH, lalu pasang Flutter yang dipilih di depan.
+          # (Dulu `export PATH=$PRIMARY_PATH` saat regen bisa memakai Flutter yang BEDA dari yang sedang dicoba.)
+          BASE_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while IFS= read -r d; do [ -x "$d/flutter" ] || printf '%s:' "$d"; done)
+          BASE_PATH="${BASE_PATH%:}"
+          select_flutter() { export PATH="$1/bin:$1/bin/cache/dart-sdk/bin:$BASE_PATH"; hash -r; }
+          PRIMARY_FLUTTER_BIN="$(command -v flutter 2> /dev/null)"
+          if [ -n "$PRIMARY_FLUTTER_BIN" ]; then
+            PRIMARY_FLUTTER_DIR="$(dirname "$(dirname "$(readlink -f "$PRIMARY_FLUTTER_BIN")")")"
+            select_flutter "$PRIMARY_FLUTTER_DIR"
+          fi
           PRIMARY_JDK="$JAVA_VER"
           export CURRENT_JDK="$JAVA_VER"
           export JAVA_ALTS
@@ -1423,9 +1616,13 @@ jobs:
           }
 
           pub_get() {
-            local i
+            local i out="$RUNNER_TEMP/pubget.out" rc
             for i in 1 2 3; do
-              if timeout 240s flutter pub get >> "$LOG" 2>&1; then return 0; fi
+              timeout 240s flutter pub get > "$out" 2>&1; rc=$?
+              cat "$out" >> "$LOG"
+              if [ "$rc" -eq 0 ]; then return 0; fi
+              # Gagal karena versi SDK / konflik dependency = deterministik: mengulang tidak ada gunanya
+              if grep -qiE "version solving failed|requires SDK version|current Dart SDK version|current Flutter SDK version" "$out"; then break; fi
               say "⚠️ pub get percobaan $i gagal — ulangi..."
               sleep 4
             done
@@ -1443,6 +1640,12 @@ jobs:
             local pc="${PUB_CACHE:-$HOME/.pub-cache}"
             [ -d "$pc" ] || return 0
             grep -rl --include=*.gradle --include=*.kts "jcenter()" "$pc" 2> /dev/null | xargs -r sed -i 's/jcenter()/mavenCentral()/g'
+            # Plugin lama memanggil getDefaultProguardFile('proguard-android.txt'): AGP baru menolaknya ("no longer supported").
+            # 'proguard-android-optimize.txt' ada di SEMUA versi AGP, jadi aman diganti untuk plugin & project.
+            grep -rl --include=*.gradle --include=*.kts "proguard-android\.txt" "$pc" 2> /dev/null | xargs -r sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g'
+            if [ -d android ]; then
+              grep -rl --include=*.gradle --include=*.kts "proguard-android\.txt" android 2> /dev/null | xargs -r sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g'
+            fi
             return 0
           }
 
@@ -1483,6 +1686,7 @@ jobs:
             say ""
             say "════════ PERCOBAAN: $label (menit ke-$(($(el) / 60))) ════════"
             flutter --version >> "$LOG" 2>&1
+            CUR_VER="$(flutter --version 2> /dev/null | sed -n 's/^Flutter \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
             echo '{"done":["no-tree-shake"]}' > "$STATE"
             : > "$FIXENV"
             rm -rf build .dart_tool .flutter-plugins .flutter-plugins-dependencies android/.gradle android/app/build
@@ -1516,7 +1720,7 @@ jobs:
           # Jaringan putus, timeout, dll -> tidak diulang (hemat waktu, langsung kasih log).
           versiony() {
             slice_from "$ATT_OFF"
-            grep -qiE "Because .*(depends on|requires)|version solving failed|current Dart SDK version|requires SDK version|lib/.*\.dart:[0-9]+:[0-9]+: Error|Error: (The method|The getter|The setter|Method not found|Undefined name|No named parameter|Too (many|few) positional)|isn't defined for|is not a subtype|Unsupported (class file|Java)|Could not (find|resolve|determine)|Plugin .* not found|Namespace not specified|incompatible|unresolved reference|Execution failed for task ':[A-Za-z_0-9:-]+:(compile|process|merge|dexBuilder|mapRelease|checkRelease)|Gradle task assemble[A-Za-z]* failed" "$SLICE"
+            grep -qiE "Because .*(depends on|requires)|version solving failed|current Dart SDK version|requires SDK version|lib/.*\.dart:[0-9]+:[0-9]+: Error|Error: (The method|The getter|The setter|Method not found|Undefined name|No named parameter|Too (many|few) positional)|isn't defined for|is not a subtype|Unsupported (class file|Java)|Could not (find|resolve|determine)|Plugin .* not found|Namespace not specified|incompatible|unresolved reference|Execution failed for task ':[A-Za-z_0-9:-]+:(compile|process|merge|dexBuilder|mapRelease|checkRelease)|Gradle task assemble[A-Za-z]* failed|unable to resolve class|groovy\.xml\.QName|startup failed|problem occurred evaluating|no longer supported" "$SLICE"
           }
 
           install_flutter() {
@@ -1524,35 +1728,61 @@ jobs:
             if [ ! -d "$dir" ]; then
               git clone --quiet --depth 1 --branch "$v" https://github.com/flutter/flutter.git "$dir" >> "$LOG" 2>&1 || return 1
             fi
-            export PATH="$dir/bin:$dir/bin/cache/dart-sdk/bin:$PRIMARY_PATH"
+            select_flutter "$dir"
             flutter config --no-analytics > /dev/null 2>&1
             flutter precache --android >> "$LOG" 2>&1
             return 0
           }
 
+          # Urutan versi Flutter dinamis (ci/pick.py): belajar dari error tiap percobaan.
+          #  - dependency butuh Dart lebih baru  -> naik ke Flutter yang Dart-nya cukup
+          #  - Flutter terlalu LAMA untuk Gradle  -> naik
+          #  - plugin lama vs tooling terlalu BARU (AGP 9, dll) -> turun
+          # Selalu versi terbaru yang masih layak lebih dulu; tidak pernah mengulang versi yang sudah dicoba.
+          REL="$RUNNER_TEMP/releases.json"
+          PICKSTATE="$RUNNER_TEMP/pick_state.json"
+          echo '{"tried":[]}' > "$PICKSTATE"
+          MAX_FLUTTER_STEPS=6
+          next_flutter() {
+            local v=""
+            if [ -s "$REL" ]; then
+              v=$(python3 "$CI/pick.py" "$REL" "$PICKSTATE" "$SLICE" "$CUR_VER" 2>> "$LOG")
+            fi
+            if [ -z "$v" ] && [ ! -s "$REL" ]; then
+              # daftar rilis tidak tersedia -> pakai cadangan statis hasil deteksi
+              for c in $FLUTTER_FALLBACKS; do
+                case " $FALLBACK_USED " in *" $c "*) continue;; esac
+                FALLBACK_USED="$FALLBACK_USED $c"; v="$c"; break
+              done
+            fi
+            printf '%s' "$v"
+          }
+
           OK=0
+          FALLBACK_USED=""
           use_java "$PRIMARY_JDK"
           attempt "Flutter utama" && OK=1
 
-          if [ "$OK" -ne 1 ] && [ "$LAST_RC" -ne 124 ] && [ "$LAST_RC" -ne 137 ]; then
-            for V in $FLUTTER_FALLBACKS; do
-              if ! can_try; then say "⏱ sisa waktu tidak cukup untuk percobaan Flutter lain"; break; fi
-              if ! versiony; then say "ℹ️ kegagalan bukan masalah versi — percobaan Flutter lain dilewati"; break; fi
-              say ""
-              say "↻ Build gagal — mencoba Flutter $V"
-              if ! install_flutter "$V"; then say "⚠️ Flutter $V tidak bisa dipasang"; continue; fi
-              use_java "$PRIMARY_JDK"
-              if attempt "Flutter $V"; then OK=1; break; fi
-              if [ "$LAST_RC" -eq 124 ] || [ "$LAST_RC" -eq 137 ]; then break; fi
-            done
-          fi
+          STEPS=0
+          while [ "$OK" -ne 1 ] && [ "$LAST_RC" -ne 124 ] && [ "$LAST_RC" -ne 137 ] && [ "$STEPS" -lt "$MAX_FLUTTER_STEPS" ]; do
+            if ! can_try; then say "⏱ sisa waktu tidak cukup untuk percobaan Flutter lain"; break; fi
+            if ! versiony; then say "ℹ️ kegagalan bukan masalah versi — percobaan Flutter lain dilewati"; break; fi
+            slice_from "$ATT_OFF"
+            V=$(next_flutter)
+            if [ -z "$V" ]; then say "ℹ️ tidak ada versi Flutter lain yang layak dicoba"; break; fi
+            STEPS=$((STEPS + 1))
+            say ""
+            say "↻ Build gagal di Flutter ${CUR_VER:-?} — mencoba Flutter $V (percobaan versi ke-$STEPS)"
+            if ! install_flutter "$V"; then say "⚠️ Flutter $V tidak bisa dipasang"; CUR_VER=""; continue; fi
+            use_java "$PRIMARY_JDK"
+            if attempt "Flutter $V"; then OK=1; break; fi
+          done
 
           if [ "$OK" -ne 1 ] && [ -d android ] && [ "$LAST_RC" -ne 124 ] && can_try; then
             slice_from "$ATT_OFF"
             if grep -qiE "AndroidManifest|aapt|Execution failed for task|What went wrong|Gradle task|namespace|embedding|Kotlin" "$SLICE"; then
               say ""
               say "↻ Upaya terakhir: bangun ulang folder android/ dari template Flutter"
-              export PATH="$PRIMARY_PATH"
               NAME=$(sed -n 's/^name:[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' pubspec.yaml | head -n 1)
               if [ -z "$NAME" ] || echo "$NAME" | grep -qE '^[0-9]'; then NAME="app_$NAME"; fi
               rm -rf android_orig
