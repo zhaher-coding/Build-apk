@@ -16,7 +16,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -27,6 +26,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.0'
           channel: stable
           cache: true
 
@@ -206,9 +206,8 @@ jobs:
       - name: Download Icon
         run: |
           mkdir -p myapp/assets/icon
-          sudo apt-get update -y
-          sudo apt-get install -y imagemagick || (sleep 5 && sudo apt-get update -y --fix-missing && sudo apt-get install -y imagemagick)
-          curl -L --retry 3 --connect-timeout 20 --max-time 300 \
+          sudo apt-get install -y imagemagick
+          curl -L \
             -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/octet-stream" \
             "${{ github.event.inputs.icon_url }}" \
@@ -227,19 +226,7 @@ jobs:
           cd myapp && dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
 
       - name: Build APK
-        run: |
-          # Terima lisensi SDK (sdkmanager baru butuh JDK 17) lalu build dengan retry
-          SDKM="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
-          if [ -x "$SDKM" ]; then yes | "$SDKM" --licenses > /dev/null 2>&1 || true; fi
-          cd myapp
-          for i in 1 2 3; do
-            if flutter build apk --release; then exit 0; fi
-            echo "⚠️ build percobaan $i gagal — bersihkan lalu ulangi"
-            flutter clean > /dev/null 2>&1 || true
-            flutter pub get > /dev/null 2>&1 || true
-            sleep 5
-          done
-          exit 1
+        run: cd myapp && flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
